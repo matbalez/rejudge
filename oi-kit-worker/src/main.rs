@@ -1,7 +1,5 @@
-#[cfg(feature = "eredu")]
-mod eredu_engine;
-#[cfg(feature = "eredu")]
-mod eredu_provider;
+#[cfg(feature = "local-inference")]
+mod local_inference;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -110,7 +108,7 @@ impl MachineSession for Session {
 
 enum Effect {
     Message(Message),
-    Usage,
+    Usage(ProviderUsage),
 }
 
 impl From<Message> for Effect {
@@ -120,8 +118,8 @@ impl From<Message> for Effect {
 }
 
 impl InferenceEffect for Effect {
-    fn record_usage(_: ProviderUsage) -> Self {
-        Self::Usage
+    fn record_usage(usage: ProviderUsage) -> Self {
+        Self::Usage(usage)
     }
 }
 
@@ -149,8 +147,18 @@ impl EffectHandler<Session, Effect> for Runtime {
     async fn apply_effects(&self, _: &Session, effects: &mut [Effect], _: &Emitter) -> Result<()> {
         let mut session = self.0.lock().expect("session lock");
         for effect in effects {
-            if let Effect::Message(message) = effect {
-                session.conversation.push(message.clone());
+            match effect {
+                Effect::Message(message) => session.conversation.push(message.clone()),
+                Effect::Usage(usage) => {
+                    if let (Some(input), Some(output)) =
+                        (usage.usage.input_tokens, usage.usage.output_tokens)
+                    {
+                        eprintln!(
+                            "[oi-kit usage] {} input={input} output={output}",
+                            session.id
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -253,32 +261,34 @@ impl InferenceRequestPreparer<Session> for Prompt {
 
 #[derive(Default)]
 struct WorkerModels {
-    #[cfg(feature = "eredu")]
-    eredu: tokio::sync::OnceCell<Arc<eredu_provider::EreduProvider>>,
+    #[cfg(feature = "local-inference")]
+    local: tokio::sync::OnceCell<(
+        String,
+        Arc<oi_kit_providers::local_inference::LocalInferenceProvider>,
+    )>,
 }
 
 impl WorkerModels {
-    async fn eredu(&self, model_path: &str) -> Result<Arc<dyn Provider>> {
-        #[cfg(feature = "eredu")]
+    async fn local(&self, model_path: &str) -> Result<Arc<dyn Provider>> {
+        #[cfg(feature = "local-inference")]
         {
-            let provider = self
-                .eredu
+            let (loaded_path, provider) = self
+                .local
                 .get_or_try_init(|| async {
-                    eredu_provider::EreduProvider::load(model_path)
-                        .await
-                        .map(Arc::new)
+                    let provider = local_inference::load(model_path).await?;
+                    anyhow::Ok((model_path.to_owned(), provider))
                 })
                 .await?;
             anyhow::ensure!(
-                provider.model_path == model_path,
-                "worker already loaded a different Eredu model"
+                loaded_path == model_path,
+                "worker already loaded a different GGUF"
             );
             Ok(provider.clone())
         }
-        #[cfg(not(feature = "eredu"))]
+        #[cfg(not(feature = "local-inference"))]
         {
             let _ = model_path;
-            bail!("build oi-kit-worker with --features eredu for native inference")
+            bail!("build oi-kit-worker with --features local-inference for llama.cpp")
         }
     }
 }
@@ -286,7 +296,7 @@ impl WorkerModels {
 async fn provider(name: &str, model_id: &str, models: &WorkerModels) -> Result<Arc<dyn Provider>> {
     let tls = Some(Default::default());
     match name {
-        "eredu" => models.eredu(model_id).await,
+        "local-inference" => models.local(model_id).await,
         "opencode-go" => {
             let provider = opencode_go::create(tls, EnvKeyResolver)
                 .context("configure OpenCode Go with OPENCODE_API_KEY")?;
@@ -327,7 +337,7 @@ async fn provider(name: &str, model_id: &str, models: &WorkerModels) -> Result<A
             Ok(Arc::new(OpenAiProvider::new(client)))
         }
         _ => bail!(
-            "unsupported oi-kit demo provider {name}; use eredu, opencode-go, ollama, or openai"
+            "unsupported oi-kit demo provider {name}; use local-inference, opencode-go, ollama, or openai"
         ),
     }
 }
@@ -500,11 +510,13 @@ async fn main() -> Result<()> {
         tasks.spawn(async move {
             let (id, result) = match command {
                 Command::Preload { id, model } => {
-                    let result = match model.strip_prefix("eredu/") {
+                    let result = match model.strip_prefix("local-inference/") {
                         Some(path) if !path.is_empty() => {
-                            models.eredu(path).await.map(|_| "ready".into())
+                            models.local(path).await.map(|_| "ready".into())
                         }
-                        _ => Err(anyhow!("preload requires eredu/<model-path>")),
+                        _ => Err(anyhow!(
+                            "preload requires local-inference/<absolute-gguf-path>"
+                        )),
                     };
                     (id, result)
                 }

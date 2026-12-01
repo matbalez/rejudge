@@ -23,8 +23,8 @@ async function findWeights(model) {
 }
 
 try {
-  const source = process.env.REJUDGE_EREDU_GGUF
-    ? resolve(process.env.REJUDGE_EREDU_GGUF)
+  const source = process.env.REJUDGE_LLAMA_GGUF
+    ? resolve(process.env.REJUDGE_LLAMA_GGUF)
     : await findWeights(process.env.OLLAMA_MODEL);
   const file = await open(source);
   try {
@@ -35,8 +35,8 @@ try {
     await file.close();
   }
   await symlink(source, process.argv[2]);
-  console.error(`Eredu will load ${source}`);
+  console.error(`llama.cpp will load ${source}`);
 } catch (error) {
-  console.error(`Could not select the GGUF for Eredu (${error.message}). Set REJUDGE_EREDU_GGUF to its absolute path to specify it directly.`);
+  console.error(`Could not select the GGUF for llama.cpp (${error.message}). Set REJUDGE_LLAMA_GGUF to its absolute path to specify it directly.`);
   process.exitCode = 1;
 }
