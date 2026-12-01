@@ -14,7 +14,7 @@ interface WorkerRequest {
 interface PendingTurn {
   resolve: (text: string) => void;
   reject: (error: Error) => void;
-  onTool: (name: string, path?: string) => void;
+  onTool?: (name: string, path?: string) => void;
 }
 
 /** One worker multiplexes all the oi-kit turns, identified by their request IDs. */
@@ -40,8 +40,11 @@ export function startOiKitWorker() {
     fail(new Error(`could not start oi-kit worker at ${binary} (${message}). Run cargo build --locked in oi-kit-worker or set REJUDGE_OI_KIT_WORKER.`));
   });
   worker.stdin.on("error", (error) => fail(new Error(`oi-kit worker input failed: ${error.message}`)));
-  worker.on("close", (code, signal) => {
-    fail(new Error(`oi-kit worker exited (${signal ?? code})`));
+  const closed = new Promise<void>((resolve) => {
+    worker.once("close", (code, signal) => {
+      fail(new Error(`oi-kit worker exited (${signal ?? code})`));
+      resolve();
+    });
   });
 
   lines.on("line", (line) => {
@@ -51,7 +54,7 @@ export function startOiKitWorker() {
       if (!turn || typeof reply.id !== "string") throw new Error("unknown request ID");
 
       if (reply.type === "tool" && typeof reply.name === "string") {
-        turn.onTool(reply.name, typeof reply.path === "string" ? reply.path : undefined);
+        turn.onTool?.(reply.name, typeof reply.path === "string" ? reply.path : undefined);
       } else if (reply.type === "result" && typeof reply.text === "string") {
         pending.delete(reply.id);
         turn.resolve(reply.text);
@@ -68,16 +71,22 @@ export function startOiKitWorker() {
     }
   });
 
+  function send(id: string, options: WorkerRequest | { type: "preload"; model: string }, onTool?: PendingTurn["onTool"]): Promise<string> {
+    if (failed) return Promise.reject(failed);
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, onTool });
+      worker.stdin.write(`${JSON.stringify({ id, ...options })}\n`);
+    });
+  }
+
   return {
-    prompt(id: string, options: WorkerRequest, onTool: PendingTurn["onTool"]): Promise<string> {
-      if (failed) return Promise.reject(failed);
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject, onTool });
-        worker.stdin.write(`${JSON.stringify({ id, ...options })}\n`);
-      });
+    prompt: send,
+    preload(model: string): Promise<string> {
+      return send("warmup", { type: "preload", model });
     },
-    close(): void {
+    close(): Promise<void> {
       worker.stdin.end();
+      return closed;
     },
   };
 }

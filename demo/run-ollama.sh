@@ -24,6 +24,12 @@ trap 'rm -rf -- "$demo_config"' EXIT
 export XDG_CONFIG_HOME="$demo_config/config"
 export PI_CODING_AGENT_DIR="$demo_config/pi"
 
+unset REJUDGE_DEMO_EREDU_GGUF
+if [[ ${REJUDGE_DEMO_OI_ENGINE:-ollama} == eredu ]]; then
+  export REJUDGE_DEMO_EREDU_GGUF="$demo_config/model.gguf"
+  node "$rejudge_root/demo/link-ollama-gguf.mjs" "$REJUDGE_DEMO_EREDU_GGUF"
+fi
+
 node --input-type=module <<'EOF'
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

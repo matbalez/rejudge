@@ -1,3 +1,8 @@
+#[cfg(feature = "eredu")]
+mod eredu_engine;
+#[cfg(feature = "eredu")]
+mod eredu_provider;
+
 use std::{
     collections::{HashMap, HashSet},
     env,
@@ -42,6 +47,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_FILE_BYTES: u64 = 32_768;
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Command {
+    Preload {
+        id: String,
+        model: String,
+    },
+    // The original prompt command has no type field.
+    #[serde(untagged)]
+    Review(Request),
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,9 +251,42 @@ impl InferenceRequestPreparer<Session> for Prompt {
     }
 }
 
-fn provider(name: &str) -> Result<Arc<dyn Provider>> {
+#[derive(Default)]
+struct WorkerModels {
+    #[cfg(feature = "eredu")]
+    eredu: tokio::sync::OnceCell<Arc<eredu_provider::EreduProvider>>,
+}
+
+impl WorkerModels {
+    async fn eredu(&self, model_path: &str) -> Result<Arc<dyn Provider>> {
+        #[cfg(feature = "eredu")]
+        {
+            let provider = self
+                .eredu
+                .get_or_try_init(|| async {
+                    eredu_provider::EreduProvider::load(model_path)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?;
+            anyhow::ensure!(
+                provider.model_path == model_path,
+                "worker already loaded a different Eredu model"
+            );
+            Ok(provider.clone())
+        }
+        #[cfg(not(feature = "eredu"))]
+        {
+            let _ = model_path;
+            bail!("build oi-kit-worker with --features eredu for native inference")
+        }
+    }
+}
+
+async fn provider(name: &str, model_id: &str, models: &WorkerModels) -> Result<Arc<dyn Provider>> {
     let tls = Some(Default::default());
     match name {
+        "eredu" => models.eredu(model_id).await,
         "opencode-go" => {
             let provider = opencode_go::create(tls, EnvKeyResolver)
                 .context("configure OpenCode Go with OPENCODE_API_KEY")?;
@@ -276,7 +326,9 @@ fn provider(name: &str) -> Result<Arc<dyn Provider>> {
             let client = ApiClient::new_with_tls("https://api.openai.com".into(), auth, tls)?;
             Ok(Arc::new(OpenAiProvider::new(client)))
         }
-        _ => bail!("unsupported oi-kit demo provider {name}; use opencode-go, ollama, or openai"),
+        _ => bail!(
+            "unsupported oi-kit demo provider {name}; use eredu, opencode-go, ollama, or openai"
+        ),
     }
 }
 
@@ -313,13 +365,17 @@ fn report_tools(
     }
 }
 
-async fn run(request: Request, output: UnboundedSender<Output>) -> Result<String> {
+async fn run(
+    request: Request,
+    output: UnboundedSender<Output>,
+    models: &WorkerModels,
+) -> Result<String> {
     let (provider_name, model_id) = request
         .model
         .split_once('/')
         .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
         .context("model must use provider/model-id format")?;
-    let provider = provider(provider_name)?;
+    let provider = provider(provider_name, model_id, models).await?;
     let mut model = ModelConfig::new(model_id);
     if let Some(reasoning) = request.reasoning.as_deref() {
         let reasoning = if reasoning == "minimal" {
@@ -426,12 +482,13 @@ async fn main() -> Result<()> {
     });
     let mut tasks = JoinSet::new();
     let mut lines = BufReader::new(io::stdin()).lines();
+    let models = Arc::new(WorkerModels::default());
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
-        let request = match serde_json::from_str::<Request>(&line) {
+        let command = match serde_json::from_str::<Command>(&line) {
             Ok(request) => request,
             Err(error) => {
                 eprintln!("worker received an invalid request: {error}");
@@ -439,9 +496,24 @@ async fn main() -> Result<()> {
             }
         };
         let output = output.clone();
+        let models = models.clone();
         tasks.spawn(async move {
-            let id = request.id.clone();
-            let result = match run(request, output.clone()).await {
+            let (id, result) = match command {
+                Command::Preload { id, model } => {
+                    let result = match model.strip_prefix("eredu/") {
+                        Some(path) if !path.is_empty() => {
+                            models.eredu(path).await.map(|_| "ready".into())
+                        }
+                        _ => Err(anyhow!("preload requires eredu/<model-path>")),
+                    };
+                    (id, result)
+                }
+                Command::Review(request) => {
+                    let id = request.id.clone();
+                    (id, run(request, output.clone(), &models).await)
+                }
+            };
+            let result = match result {
                 Ok(text) => Output::Result { id, text },
                 Err(error) => Output::Error {
                     id,

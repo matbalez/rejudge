@@ -1,5 +1,6 @@
 import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { CompareOrder } from "./cli-args.ts";
@@ -51,7 +52,7 @@ const compareReadTool = defineTool({
 type Backend = "Pi" | "oi-kit";
 type PromptAgent = (roleKey: RoleKey, model: ModelSpec, prompt: string) => Promise<string>;
 
-function printTool(backend: Backend, role: RoleKey, tool: string, path?: string): void {
+function printTool(backend: string, role: RoleKey, tool: string, path?: string): void {
   const detail = path?.replace(/\s+/g, " ").slice(0, 120);
   console.error(`[${backend}] ${role} ${tool}${detail ? ` ${detail}` : ""}`);
 }
@@ -59,29 +60,39 @@ function printTool(backend: Backend, role: RoleKey, tool: string, path?: string)
 type LaneResult = { answer: string; duration: string } | { error: string; duration: string };
 
 // The Ollama demo owns its model during a comparison. Ordinary CLI runs leave the provider alone.
-async function prepareDemoModel(model: string): Promise<void> {
+async function setOllamaResidency(model: string, keepAlive: 0 | "5m"): Promise<void> {
   const host = (process.env.OLLAMA_HOST || "http://127.0.0.1:11434").replace(/\/+$/, "").replace(/\/v1$/, "");
   const base = host.includes("://") ? host : `http://${host}`;
-  console.error(`Clearing Ollama's prompt cache and preloading ${model} before timing`);
-  for (const keepAlive of [0, "5m"]) {
-    const response = await fetch(`${base}/api/generate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, stream: false, keep_alive: keepAlive }),
-    });
-    if (!response.ok) throw new Error(`Ollama model preparation failed (${response.status}): ${await response.text()}`);
-    const result = await response.json();
-    if (!result || typeof result !== "object" || !("done" in result) || result.done !== true) {
-      throw new Error(`Ollama model preparation did not finish for ${model}`);
-    }
+  const response = await fetch(`${base}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, stream: false, keep_alive: keepAlive }),
+  });
+  if (!response.ok) throw new Error(`Ollama model preparation failed (${response.status}): ${await response.text()}`);
+  const result = await response.json();
+  if (!result || typeof result !== "object" || !("done" in result) || result.done !== true) {
+    throw new Error(`Ollama model preparation did not finish for ${model}`);
+  }
+  if (keepAlive !== 0) return;
+
+  // Unload can be acknowledged before Ollama releases its runner and GPU memory.
+  const tag = model.slice(model.lastIndexOf("/") + 1).includes(":") ? model : `${model}:latest`;
+  const deadline = performance.now() + 30_000;
+  for (;;) {
+    const ps = await fetch(`${base}/api/ps`);
+    if (!ps.ok) throw new Error(`Could not check loaded Ollama models (${ps.status})`);
+    const { models } = await ps.json() as { models: { name: string; model: string }[] };
+    if (!models.some((entry) => entry.name === tag || entry.model === tag)) return;
+    if (performance.now() >= deadline) throw new Error(`Ollama still has ${model} loaded after unload`);
+    await delay(100);
   }
 }
 
-async function runLane(backend: Backend, config: RejudgeConfig, question: string, promptAgent: PromptAgent): Promise<LaneResult> {
+async function runLane(backend: string, config: RejudgeConfig, question: string, promptAgent: PromptAgent, modelLabel?: string): Promise<LaneResult> {
   const start = performance.now();
   const duration = () => `${((performance.now() - start) / 1_000).toFixed(1)}s`;
   const turn = async (role: RoleKey, model: ModelSpec, prompt: string): Promise<string> => {
-    console.error(`[${backend}] ${role} ${model.id}@${model.level} started`);
+    console.error(`[${backend}] ${role} ${modelLabel ?? model.id}@${model.level} started`);
     try {
       const answer = await promptAgent(role, model, prompt);
       if (!answer.trim()) throw new Error("returned an empty answer");
@@ -98,7 +109,7 @@ async function runLane(backend: Backend, config: RejudgeConfig, question: string
     const reviews = await Promise.allSettled(config.reviewers.map(async (model, index) => {
       const role = panelRoleKey(index);
       const report = await turn(role, model, reviewerPrompt);
-      return `### ${role} (${model.id})\n${report}`;
+      return `### ${role} (${modelLabel ?? model.id})\n${report}`;
     }));
     const reports = reviews.map((review) => {
       if (review.status === "rejected") throw review.reason;
@@ -121,7 +132,14 @@ async function runLane(backend: Backend, config: RejudgeConfig, question: string
 
 export async function runComparison(config: RejudgeConfig, question: string, cwd: string, order: CompareOrder = "pi-first"): Promise<number> {
   const backends: Backend[] = order === "pi-first" ? ["Pi", "oi-kit"] : ["oi-kit", "Pi"];
-  console.error(`Sequential comparison: ${backends.join(" then ")} • fresh review • read-only reviewers`);
+  const ollamaModel = process.env.REJUDGE_DEMO_OLLAMA_MODEL;
+  const gguf = process.env.REJUDGE_DEMO_EREDU_GGUF;
+  if (ollamaModel && [config.judge, ...config.reviewers].some((model) => model.id !== `ollama/${ollamaModel}`)) {
+    console.error(`The local demo requires ollama/${ollamaModel} for all roles. Check the fixture for a project config override.`);
+    return 1;
+  }
+  const labels = { Pi: ollamaModel ? "Pi / Ollama" : "Pi", "oi-kit": gguf ? "oi-kit / Eredu" : ollamaModel ? "oi-kit / Ollama" : "oi-kit" };
+  console.error(`Sequential comparison • ${backends.map((backend) => labels[backend]).join(" then ")} • fresh review • read-only reviewers`);
 
   const piPrompt: PromptAgent = async (role, model, prompt) => {
     const result = await runAgent(model.id, prompt, {
@@ -132,7 +150,7 @@ export async function runComparison(config: RejudgeConfig, question: string, cwd
       compare: { systemPrompt: SYSTEM_PROMPT, readTool: compareReadTool },
       activitySink(event) {
         if (event.kind === "activity" && event.phase === "start" && event.activity === "read") {
-          printTool("Pi", role, event.activity, event.detail);
+          printTool(labels.Pi, role, event.activity, event.detail);
         }
       },
     });
@@ -143,37 +161,46 @@ export async function runComparison(config: RejudgeConfig, question: string, cwd
   const systemPrompt = `${SYSTEM_PROMPT}\n\n<cwd>\n${cwd.replaceAll("\\", "/")}\n</cwd>`;
   let exitCode = 0;
   for (const backend of backends) {
-    if (process.env.REJUDGE_DEMO_OLLAMA_MODEL) {
-      try {
-        await prepareDemoModel(process.env.REJUDGE_DEMO_OLLAMA_MODEL);
-      } catch (error) {
-        console.error(`[${backend}] Could not prepare Ollama for timing (${error instanceof Error ? error.message : String(error)})`);
-        return 1;
-      }
-    }
-
+    const label = labels[backend];
+    const nativeModel = backend === "oi-kit" && gguf ? `eredu/${gguf}` : undefined;
     let worker: ReturnType<typeof startOiKitWorker> | undefined;
     const oiPrompt: PromptAgent = (role, model, prompt) => {
-      // Start the shared worker on the first reviewer turn, inside its backend's timer.
       worker ??= startOiKitWorker();
       return worker.prompt(role, {
         cwd,
-        model: model.id,
+        model: nativeModel ?? model.id,
         reasoning: model.level,
         prompt,
         systemPrompt,
         tools: role !== JUDGE_ROLE_KEY,
-      }, (tool, path) => printTool("oi-kit", role, tool, path));
+      }, (tool, path) => printTool(label, role, tool, path));
     };
     try {
-      const verdict = await runLane(backend, config, question, backend === "Pi" ? piPrompt : oiPrompt);
-      process.stdout.write(`\n## ${backend} verdict (${verdict.duration} wall time)\n\n`);
+      if (ollamaModel) {
+        await setOllamaResidency(ollamaModel, 0);
+      }
+      if (nativeModel || ollamaModel) {
+        const start = performance.now();
+        if (nativeModel) {
+          worker = startOiKitWorker();
+          await worker.preload(nativeModel);
+        } else if (ollamaModel) {
+          await setOllamaResidency(ollamaModel, "5m");
+        }
+        console.error(`[${label}] model ready in ${((performance.now() - start) / 1_000).toFixed(1)}s • starting review timer`);
+      }
+
+      const verdict = await runLane(label, config, question, backend === "Pi" ? piPrompt : oiPrompt, ollamaModel);
+      process.stdout.write(`\n## ${label} verdict (${verdict.duration} wall time)\n\n`);
       process.stdout.write("answer" in verdict ? formatReviewAnswerOutput(verdict.answer) : `Error: ${verdict.error}\n`);
       if ("error" in verdict) {
         exitCode = 1;
       }
+    } catch (error) {
+      console.error(`[${label}] ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
     } finally {
-      worker?.close();
+      await worker?.close();
     }
   }
   return exitCode;

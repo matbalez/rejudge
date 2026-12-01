@@ -5,9 +5,21 @@ edition = "2021"
 rust-version = "1.95"
 publish = false
 
+[features]
+eredu = [
+    "dep:futures",
+    "dep:oi-kit-inference",
+    "dep:oi-kit-inference-backend-mlx",
+    "dep:oi-kit-inference-core",
+]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+futures = { version = "0.3", optional = true }
+oi-kit-inference = { git = "https://github.com/aaif-goose/oi-kit-inference.git", rev = "94a832f46822561c00e5d953a57b922ecb10f388", default-features = false, features = ["mlx", "metal"], optional = true }
+oi-kit-inference-backend-mlx = { git = "https://github.com/aaif-goose/oi-kit-inference.git", rev = "94a832f46822561c00e5d953a57b922ecb10f388", default-features = false, features = ["metal"], optional = true }
+oi-kit-inference-core = { git = "https://github.com/aaif-goose/oi-kit-inference.git", rev = "94a832f46822561c00e5d953a57b922ecb10f388", optional = true }
 oi-kit-agent = "=0.1.0-alpha.15"
 oi-kit-provider-types = "=0.1.0-alpha.15"
 oi-kit-providers = { version = "=0.1.0-alpha.15", features = ["rustls-tls"] }
