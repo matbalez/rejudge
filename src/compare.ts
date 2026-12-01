@@ -2,6 +2,7 @@ import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { CompareOrder } from "./cli-args.ts";
 import type { ModelSpec, RejudgeConfig } from "./config.ts";
 import { JUDGE_ROLE_KEY, panelRoleKey, type RoleKey } from "./events.ts";
 import { startOiKitWorker } from "./oi-kit-worker.ts";
@@ -57,6 +58,25 @@ function printTool(backend: Backend, role: RoleKey, tool: string, path?: string)
 
 type LaneResult = { answer: string; duration: string } | { error: string; duration: string };
 
+// The Ollama demo owns its model during a comparison. Ordinary CLI runs leave the provider alone.
+async function prepareDemoModel(model: string): Promise<void> {
+  const host = (process.env.OLLAMA_HOST || "http://127.0.0.1:11434").replace(/\/+$/, "").replace(/\/v1$/, "");
+  const base = host.includes("://") ? host : `http://${host}`;
+  console.error(`Clearing Ollama's prompt cache and preloading ${model} before timing`);
+  for (const keepAlive of [0, "5m"]) {
+    const response = await fetch(`${base}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, stream: false, keep_alive: keepAlive }),
+    });
+    if (!response.ok) throw new Error(`Ollama model preparation failed (${response.status}): ${await response.text()}`);
+    const result = await response.json();
+    if (!result || typeof result !== "object" || !("done" in result) || result.done !== true) {
+      throw new Error(`Ollama model preparation did not finish for ${model}`);
+    }
+  }
+}
+
 async function runLane(backend: Backend, config: RejudgeConfig, question: string, promptAgent: PromptAgent): Promise<LaneResult> {
   const start = performance.now();
   const duration = () => `${((performance.now() - start) / 1_000).toFixed(1)}s`;
@@ -99,10 +119,10 @@ async function runLane(backend: Backend, config: RejudgeConfig, question: string
   }
 }
 
-export async function runComparison(config: RejudgeConfig, question: string, cwd: string): Promise<number> {
-  console.error("Comparing Pi and oi-kit • fresh review • read-only reviewers");
+export async function runComparison(config: RejudgeConfig, question: string, cwd: string, order: CompareOrder = "pi-first"): Promise<number> {
+  const backends: Backend[] = order === "pi-first" ? ["Pi", "oi-kit"] : ["oi-kit", "Pi"];
+  console.error(`Sequential comparison: ${backends.join(" then ")} • fresh review • read-only reviewers`);
 
-  const worker = startOiKitWorker();
   const piPrompt: PromptAgent = async (role, model, prompt) => {
     const result = await runAgent(model.id, prompt, {
       cwd,
@@ -121,26 +141,40 @@ export async function runComparison(config: RejudgeConfig, question: string, cwd
     return result.value.text;
   };
   const systemPrompt = `${SYSTEM_PROMPT}\n\n<cwd>\n${cwd.replaceAll("\\", "/")}\n</cwd>`;
-  const oiPrompt: PromptAgent = (role, model, prompt) => worker.prompt(role, {
-    cwd,
-    model: model.id,
-    reasoning: model.level,
-    prompt,
-    systemPrompt,
-    tools: role !== JUDGE_ROLE_KEY,
-  }, (tool, path) => printTool("oi-kit", role, tool, path));
-
-  try {
-    const [pi, oi] = await Promise.all([
-      runLane("Pi", config, question, piPrompt),
-      runLane("oi-kit", config, question, oiPrompt),
-    ]);
-    for (const [name, verdict] of [["Pi", pi], ["oi-kit", oi]] as const) {
-      process.stdout.write(`\n## ${name} verdict (${verdict.duration})\n\n`);
-      process.stdout.write("answer" in verdict ? formatReviewAnswerOutput(verdict.answer) : `Error: ${verdict.error}\n`);
+  let exitCode = 0;
+  for (const backend of backends) {
+    if (process.env.REJUDGE_DEMO_OLLAMA_MODEL) {
+      try {
+        await prepareDemoModel(process.env.REJUDGE_DEMO_OLLAMA_MODEL);
+      } catch (error) {
+        console.error(`[${backend}] Could not prepare Ollama for timing (${error instanceof Error ? error.message : String(error)})`);
+        return 1;
+      }
     }
-    return "answer" in pi && "answer" in oi ? 0 : 1;
-  } finally {
-    worker.close();
+
+    let worker: ReturnType<typeof startOiKitWorker> | undefined;
+    const oiPrompt: PromptAgent = (role, model, prompt) => {
+      // Start the shared worker on the first reviewer turn, inside its backend's timer.
+      worker ??= startOiKitWorker();
+      return worker.prompt(role, {
+        cwd,
+        model: model.id,
+        reasoning: model.level,
+        prompt,
+        systemPrompt,
+        tools: role !== JUDGE_ROLE_KEY,
+      }, (tool, path) => printTool("oi-kit", role, tool, path));
+    };
+    try {
+      const verdict = await runLane(backend, config, question, backend === "Pi" ? piPrompt : oiPrompt);
+      process.stdout.write(`\n## ${backend} verdict (${verdict.duration} wall time)\n\n`);
+      process.stdout.write("answer" in verdict ? formatReviewAnswerOutput(verdict.answer) : `Error: ${verdict.error}\n`);
+      if ("error" in verdict) {
+        exitCode = 1;
+      }
+    } finally {
+      worker?.close();
+    }
   }
+  return exitCode;
 }

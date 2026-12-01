@@ -125,7 +125,7 @@ async function main(): Promise<number> {
 
   if (args.compare) {
     console.error(`config: ${path}`);
-    return await runComparison(config, prompt, cwd);
+    return await runComparison(config, prompt, cwd, args.compareOrder);
   }
 
   const liveBlock = shouldDrawLiveBlock(process.stderr);

@@ -30,6 +30,20 @@ test("compare accepts prompt input and rejects options outside a fresh read-only
   }
 });
 
+test("compare accepts either sequential run order and rejects invalid order options", () => {
+  for (const order of ["pi-first", "oi-kit-first"]) {
+    expect(parseCliArgs(["--compare", "--compare-order", order, "review this"])).toMatchObject({
+      kind: "prompt",
+      compare: true,
+      compareOrder: order,
+    });
+  }
+
+  expect(parseCliArgs(["--compare-order", "oi-kit-first", "review this"]).kind).toBe("error");
+  expect(parseCliArgs(["--compare", "--compare-order", "parallel"]).kind).toBe("error");
+  expect(parseCliArgs(["--compare", "--compare-order"]).kind).toBe("error");
+});
+
 test("multi-word positionals join into one prompt", () => {
   expect(parseCliArgs(["what", "is", "this"])).toEqual({
     kind: "prompt",

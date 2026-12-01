@@ -19,7 +19,9 @@ export const USAGE = `usage: rejudge ["your question"] | rejudge -f <file>
                    ~24h after the last successful request when a later fresh run
                    starts; cleanup is not guaranteed.
       --history    list saved runs as JSON without models, config, or stdin input
-      --compare    run a fresh read-only review with Pi and oi-kit in parallel
+      --compare    time fresh Pi and oi-kit reviews one at a time
+      --compare-order pi-first|oi-kit-first
+                   choose which backend runs first with --compare (default pi-first)
       --conversation-id ID
                    caller's conversation ID for history lookup and new runs;
                    resume keeps the saved run's original conversation
@@ -38,12 +40,15 @@ and cannot be combined with a prompt, file, resume, or reviewer options.
 Config: nearest .rejudge/config.json from <cwd> up through parent folders, else ~/.config/rejudge/config.json.
 Key:    set OPENCODE_API_KEY in the environment (or use Pi's stored auth).`;
 
+export type CompareOrder = "pi-first" | "oi-kit-first";
+
 interface ReviewFlags {
   fullTools: boolean;
   resume?: string;
   promptAdds?: (string | undefined)[];
   conversationId?: string;
   compare?: true;
+  compareOrder?: CompareOrder;
 }
 
 export type CliArgs =
@@ -125,7 +130,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   if ("error" in extracted) return { kind: "error", message: extracted.error };
   const { rest, promptAdds } = extracted;
 
-  let values: { file?: string; help?: boolean; unsafe?: boolean; full?: boolean; resume?: string; history?: boolean; compare?: boolean; "conversation-id"?: string };
+  let values: { file?: string; help?: boolean; unsafe?: boolean; full?: boolean; resume?: string; history?: boolean; compare?: boolean; "compare-order"?: string; "conversation-id"?: string };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -138,6 +143,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         resume: { type: "string" },
         history: { type: "boolean" },
         compare: { type: "boolean" },
+        "compare-order": { type: "string" },
         "conversation-id": { type: "string" },
       },
       allowPositionals: true,
@@ -147,6 +153,14 @@ export function parseCliArgs(argv: string[]): CliArgs {
   }
 
   if (values.help) return { kind: "help" };
+
+  const compareOrder = values["compare-order"];
+  if (compareOrder !== undefined) {
+    if (!values.compare) return { kind: "error", message: "--compare-order requires --compare" };
+    if (compareOrder !== "pi-first" && compareOrder !== "oi-kit-first") {
+      return { kind: "error", message: "--compare-order must be pi-first or oi-kit-first" };
+    }
+  }
 
   const conversationId = values["conversation-id"]?.trim() || undefined;
   if (values.history) {
@@ -176,6 +190,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   const flags: ReviewFlags = { fullTools, resume, promptAdds, conversationId };
   if (values.compare) {
     flags.compare = true;
+    flags.compareOrder = compareOrder;
   }
 
   if (fileVal !== undefined && question !== "") {

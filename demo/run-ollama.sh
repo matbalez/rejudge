@@ -16,6 +16,7 @@ fi
 
 export OLLAMA_HOST=${OLLAMA_HOST:-http://127.0.0.1:11434}
 export OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:4b-instruct}
+export REJUDGE_DEMO_OLLAMA_MODEL="$OLLAMA_MODEL"
 export REJUDGE_OLLAMA_REASONING_EFFORT=${REJUDGE_OLLAMA_REASONING_EFFORT:-none}
 
 demo_config=$(mktemp -d "${TMPDIR:-/tmp}/rejudge-demo.XXXXXX")
@@ -62,5 +63,5 @@ writeFileSync(join(rejudgeConfig, "config.json"), JSON.stringify({
 }));
 EOF
 
-git diff -- src/item-at.mjs | node "$rejudge_root/bin/rejudge.js" --compare \
+git diff -- src/item-at.mjs | node "$rejudge_root/bin/rejudge.js" --compare --compare-order "${REJUDGE_COMPARE_ORDER:-pi-first}" \
   'Review this diff. Use the read tool to inspect test/item-at.test.mjs. Report any regression in two or three sentences with its file and line.'

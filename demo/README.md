@@ -17,7 +17,13 @@ ollama pull qwen3:4b-instruct
 
 The setup script creates a separate Git repo at `../rejudge-fixture`. Its `HEAD` passes all three tests. The working tree contains the one-line change under review. Run `node --test` inside the fixture after the demo to reveal the single failing test. Both scripts accept the path to the fixture as their first argument.
 
-During the run, look for file-read events from both backends and check each verdict for the failing boundary case. The recorded times reflect a concurrent run against one model server. Rejudge’s standard CLI remains available without `--compare`.
+Use the helper with a dedicated Ollama instance. It unloads and reloads the model before each backend, giving each warm weights and an empty prompt cache. It runs Pi’s entire review followed by oi-kit’s. Each verdict reports wall time from the start of that backend’s review to its judge’s answer, including agent setup, both reviewers, file reads, and the judge. Within each review the two reviewers can run concurrently. Shared CLI startup and model preparation happen outside the timers.
+
+Look for each backend reading `test/item-at.test.mjs` and check its verdict for the failing boundary case. To repeat in reverse order, run the helper again with oi-kit first.
+
+```sh
+REJUDGE_COMPARE_ORDER=oi-kit-first ./demo/run-ollama.sh
+```
 
 The Ollama helper uses temporary Pi and Rejudge config, with `qwen3:4b-instruct` in every role. Keep the fixture outside a tree with an existing `.rejudge/config.json`, since Rejudge gives project config priority. For another tool-capable model, set `OLLAMA_MODEL` to its tag and adjust `REJUDGE_OLLAMA_REASONING_EFFORT` if needed. To use your own Ollama, OpenCode Go, or OpenAI configuration, run the CLI directly from the fixture.
 
@@ -25,4 +31,4 @@ The Ollama helper uses temporary Pi and Rejudge config, with `qwen3:4b-instruct`
 git diff | node ../rejudge/bin/rejudge.js --compare 'Review this change for regressions.'
 ```
 
-Set `REJUDGE_OI_KIT_WORKER` to use a worker built at a different path. The comparison handles fresh reviews and disables judge follow-ups for both backends.
+Use `--compare-order oi-kit-first` to reverse the order when calling the CLI directly. Set `REJUDGE_OI_KIT_WORKER` to use a worker built at a different path. The comparison handles fresh reviews and disables judge follow-ups for both backends.
