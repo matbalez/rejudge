@@ -21,6 +21,15 @@ test("a single positional becomes the prompt (read-only by default)", () => {
   expect(parseCliArgs(["hello"])).toEqual({ kind: "prompt", text: "hello", fullTools: false });
 });
 
+test("compare accepts prompt input and rejects options outside a fresh read-only review", () => {
+  expect(parseCliArgs(["--compare", "review this"])).toMatchObject({ kind: "prompt", text: "review this", compare: true });
+  expect(parseCliArgs(["--compare", "-f", "prompt.txt"])).toMatchObject({ kind: "file", path: "prompt.txt", compare: true });
+  expect(parseCliArgs(["--compare"])).toMatchObject({ kind: "stdin", compare: true });
+  for (const flag of [["--resume", "run-id"], ["--unsafe"], ["--history"], ["--conversation-id", "caller"], ["--prompt-add-1", "extra"]]) {
+    expect(parseCliArgs(["--compare", ...flag]).kind).toBe("error");
+  }
+});
+
 test("multi-word positionals join into one prompt", () => {
   expect(parseCliArgs(["what", "is", "this"])).toEqual({
     kind: "prompt",

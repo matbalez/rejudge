@@ -167,6 +167,8 @@ interface CommonAgentOptions {
    * context. Default: build a fresh session.
    */
   existingSession?: AgentSession;
+  /** Use the comparison's shared instructions and isolated read-only tool set. */
+  compare?: { systemPrompt: string; readTool: ToolDefinition };
 }
 
 interface ReviewerAgentOptions {
@@ -240,7 +242,18 @@ export async function createInnerAgentSession(
   // extension (including filtered-out ones) to the model runtime (issue #9).
   const { resourceLoader, settingsManager, modelRuntime } = await createAgentSessionServices({
     cwd,
-    resourceLoaderOptions: { extensionsOverride: keepOptInExtensions },
+    settingsManager: options.compare
+      ? SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } })
+      : undefined,
+    resourceLoaderOptions: options.compare
+      ? {
+          noExtensions: true,
+          noContextFiles: true,
+          noSkills: true,
+          systemPrompt: options.compare.systemPrompt,
+          appendSystemPromptOverride: () => [],
+        }
+      : { extensionsOverride: keepOptInExtensions },
   });
   const model = await resolveModel(modelId, modelRuntime);
 
@@ -249,6 +262,9 @@ export async function createInnerAgentSession(
   if (options.role === "judge") {
     customTools = options.askPanel ? [options.askPanel] : [];
     tools = options.askPanel ? [options.askPanel.name] : [];
+  } else if (options.compare) {
+    customTools = [options.compare.readTool];
+    tools = [options.compare.readTool.name];
   } else {
     customTools = [gitDiffTool];
     tools = options.reviewerTools
@@ -373,9 +389,10 @@ async function executeAgent(
         // Only "stop" is a clean completion. "length" (truncated), "toolUse" (loop ended
         // mid tool-cycle), "error" and "aborted" are all partial/failed runs.
         if (!last) {
+          const providerError = options.compare ? session.state.errorMessage : undefined;
           return {
             kind: "failure",
-            error: retry ? "empty-output retry produced no response" : "produced no response",
+            error: providerError ?? (retry ? "empty-output retry produced no response" : "produced no response"),
             aborted: false,
           };
         }
@@ -481,7 +498,7 @@ export function runAgent(
   prompt: string,
   options: RunAgentOptions = {},
 ): Promise<Result<AgentResult, AgentFailure>> {
-  return executeAgent(modelId, prompt, options, { retryEmpty: true, disposeOnFailure: true });
+  return executeAgent(modelId, prompt, options, { retryEmpty: !options.compare, disposeOnFailure: true });
 }
 
 /** Prompt a live reviewer session again without taking ownership of it. */

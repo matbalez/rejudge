@@ -19,6 +19,7 @@ export const USAGE = `usage: rejudge ["your question"] | rejudge -f <file>
                    ~24h after the last successful request when a later fresh run
                    starts; cleanup is not guaranteed.
       --history    list saved runs as JSON without models, config, or stdin input
+      --compare    run a fresh read-only review with Pi and oi-kit in parallel
       --conversation-id ID
                    caller's conversation ID for history lookup and new runs;
                    resume keeps the saved run's original conversation
@@ -37,13 +38,20 @@ and cannot be combined with a prompt, file, resume, or reviewer options.
 Config: nearest .rejudge/config.json from <cwd> up through parent folders, else ~/.config/rejudge/config.json.
 Key:    set OPENCODE_API_KEY in the environment (or use Pi's stored auth).`;
 
-/** Parsed CLI intent. `fullTools`/`resume`/`promptAdds` ride on the prompt/file/stdin kinds (orthogonal to the source). */
+interface ReviewFlags {
+  fullTools: boolean;
+  resume?: string;
+  promptAdds?: (string | undefined)[];
+  conversationId?: string;
+  compare?: true;
+}
+
 export type CliArgs =
   | { kind: "help" }
   | { kind: "history"; conversationId?: string }
-  | { kind: "prompt"; text: string; fullTools: boolean; resume?: string; promptAdds?: (string | undefined)[]; conversationId?: string }
-  | { kind: "file"; path: string; fullTools: boolean; resume?: string; promptAdds?: (string | undefined)[]; conversationId?: string }
-  | { kind: "stdin"; fullTools: boolean; resume?: string; promptAdds?: (string | undefined)[]; conversationId?: string }
+  | ({ kind: "prompt"; text: string } & ReviewFlags)
+  | ({ kind: "file"; path: string } & ReviewFlags)
+  | ({ kind: "stdin" } & ReviewFlags)
   | { kind: "error"; message: string };
 
 export function combinePromptInput(instruction: string, input: string): string {
@@ -117,7 +125,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   if ("error" in extracted) return { kind: "error", message: extracted.error };
   const { rest, promptAdds } = extracted;
 
-  let values: { file?: string; help?: boolean; unsafe?: boolean; full?: boolean; resume?: string; history?: boolean; "conversation-id"?: string };
+  let values: { file?: string; help?: boolean; unsafe?: boolean; full?: boolean; resume?: string; history?: boolean; compare?: boolean; "conversation-id"?: string };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -129,6 +137,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         full: { type: "boolean" },
         resume: { type: "string" },
         history: { type: "boolean" },
+        compare: { type: "boolean" },
         "conversation-id": { type: "string" },
       },
       allowPositionals: true,
@@ -141,6 +150,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
 
   const conversationId = values["conversation-id"]?.trim() || undefined;
   if (values.history) {
+    if (values.compare) return { kind: "error", message: "--compare cannot be combined with --history" };
     if (positionals.length || values.file !== undefined || values.resume !== undefined || values.unsafe || values.full || promptAdds) {
       return { kind: "error", message: "--history cannot be combined with a prompt, file, resume, or reviewer options" };
     }
@@ -160,17 +170,25 @@ export function parseCliArgs(argv: string[]): CliArgs {
     if (resume === "") return { kind: "error", message: "--resume needs a run id" };
   }
 
+  if (values.compare && (resume !== undefined || fullTools || promptAdds !== undefined || conversationId !== undefined)) {
+    return { kind: "error", message: "--compare only runs fresh read-only reviews and cannot be combined with resume, conversation, or reviewer options" };
+  }
+  const flags: ReviewFlags = { fullTools, resume, promptAdds, conversationId };
+  if (values.compare) {
+    flags.compare = true;
+  }
+
   if (fileVal !== undefined && question !== "") {
     return { kind: "error", message: "use either -f <file> or a positional question, not both" };
   }
   if (fileVal !== undefined) {
     const path = fileVal.trim();
     if (path === "") return { kind: "error", message: "-f needs a file path" };
-    return { kind: "file", path, fullTools, resume, promptAdds, conversationId };
+    return { kind: "file", path, ...flags };
   }
 
   // No positional and no -f → the prompt comes from stdin. The actual read and the
   // "is this a bare interactive terminal?" guard live in cli.ts (this stays I/O-free).
-  if (question === "") return { kind: "stdin", fullTools, resume, promptAdds, conversationId };
-  return { kind: "prompt", text: question, fullTools, resume, promptAdds, conversationId };
+  if (question === "") return { kind: "stdin", ...flags };
+  return { kind: "prompt", text: question, ...flags };
 }

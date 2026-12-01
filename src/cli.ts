@@ -13,6 +13,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { combinePromptInput, parseCliArgs, USAGE } from "./cli-args.ts";
+import { runComparison } from "./compare.ts";
 import { resolveRejudgeConfig } from "./config.ts";
 import { progressTitle } from "./progress.ts";
 import { configureHttpDispatcher } from "./http-dispatcher.ts";
@@ -120,6 +121,11 @@ async function main(): Promise<number> {
   } catch (err) {
     console.error(`rejudge: ${msg(err)}\n\n${USAGE}`);
     return 1;
+  }
+
+  if (args.compare) {
+    console.error(`config: ${path}`);
+    return await runComparison(config, prompt, cwd);
   }
 
   const liveBlock = shouldDrawLiveBlock(process.stderr);

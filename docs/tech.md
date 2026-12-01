@@ -15,6 +15,8 @@ How it's built. Behavior → docs/specs/, product → docs/draft.md. Add tech de
 - Address agent slots internally by stable role key (`judge`, `panel-1`, `panel-2`, …). Provider/model IDs are configuration and display metadata, never routing keys. Persisted manifest version 4 stores these keys and rejects older ambiguous runs.
 - Run history reads optional metadata from the same manifests; malformed history fields are shown as missing rather than invalidating resume routing. CLI and Pi share the lookup result. A successful follow-up refreshes the manifest timestamp without changing the original conversation, question, or title.
 
+The standalone CLI's `--compare` demo runs a fresh Pi review alongside a fresh oi-kit review. TypeScript schedules both panels and judges with shared prompts. A local Rust subprocess embeds `oi-kit-agent` and reports tool calls and results over newline-delimited JSON. See [the demo](../demo/README.md) for its scope and build commands.
+
 ## Runtime & layout
 - Bun 1.3.13 = dev only (deps + tests). No Bun APIs (`bun:*`, `Bun.*`) in code; runs on npm + plain Node. Builds and release automation pin this version because the CLI build uses Bun's `--footer` marker.
 - Tests: Vitest.
